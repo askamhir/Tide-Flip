@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tide Flip</title>
+<meta name="claude:search" content="Tide Flip is a one-tap neon arcade game. A glowing orb swaps between the floor and ceiling of a dark corridor, collecting gold coins to build combo multipliers while dodging spikes that speed up over time. Synth sound effects, particle bursts, and a saved best score.">
+<style>
+:root{--ink:#eef1ff;--muted:#a3abd9;--gold:#ffd166;--panel:rgba(10,12,30,.8);--edge:rgba(140,220,255,.28);color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:#070816;color:var(--ink);font:16px/1.5 "Helvetica Neue",Arial,system-ui,sans-serif;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+#hud{position:fixed;top:0;left:0;right:0;display:flex;align-items:flex-start;gap:18px;padding:calc(env(safe-area-inset-top,0px) + 14px) 16px 0;pointer-events:none;font-variant-numeric:tabular-nums}
+#hud .block{display:flex;flex-direction:column;min-width:64px}
+.label{font-size:12px;color:var(--muted);letter-spacing:.02em}
+.big{font-size:30px;font-weight:800;line-height:1.1}
+#mult{color:var(--gold)}
+.spacer{flex:1}
+#hud button{pointer-events:auto;background:var(--panel);color:var(--ink);border:1px solid var(--edge);border-radius:10px;height:40px;min-width:40px;padding:0 12px;font:inherit;font-size:14px;cursor:pointer}
+.panel{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:min(420px,calc(100vw - 40px));padding:28px 26px;text-align:center;background:var(--panel);border:1px solid var(--edge);border-radius:20px;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:0 20px 60px rgba(0,0,0,.5)}
+.panel[hidden]{display:none}
+h1{margin:0 0 10px;font-size:clamp(38px,8vw,56px);font-weight:900;letter-spacing:.04em;color:#dff9ff;text-shadow:0 0 18px #5ef0ff,0 0 40px rgba(94,240,255,.4)}
+p{margin:8px 0;color:var(--muted)}
+.score{font-size:48px;font-weight:800;margin:4px 0 8px}
+.hint{margin-top:18px;font-weight:600;animation:blink 1.6s ease-in-out infinite}
+@keyframes blink{50%{opacity:.4}}
+@media (prefers-reduced-motion:reduce){.hint{animation:none}}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Tide Flip game"></canvas>
+<div id="hud">
+  <div class="block"><span class="label">Score</span><span class="big" id="score">0</span></div>
+  <div class="block"><span class="label">Best</span><span class="big" id="best">0</span></div>
+  <div class="block"><span class="label">Combo</span><span class="big" id="mult">x1</span></div>
+  <div class="spacer"></div>
+  <button id="pause" type="button">Pause</button>
+  <button id="mute" type="button">Sound on</button>
+</div>
+<div class="panel" id="menu">
+  <h1>Tide Flip</h1>
+  <p>Tap, click or press Space to swap between the floor and the ceiling.</p>
+  <p>Collect the gold and dodge the spikes. Stay in the flow to build your combo.</p>
+  <div class="hint">Tap to start</div>
+</div>
+<div class="panel" id="over" hidden>
+  <div class="label">Run over</div>
+  <div class="score" id="ov-score">0</div>
+  <p id="ov-info"></p>
+  <div class="hint">Tap to try again</div>
+</div>
+<div class="panel" id="paused" hidden>
+  <h1 style="font-size:36px">Paused</h1>
+  <p>Press P or tap to resume.</p>
+</div>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const cvs = $('c'), g = cvs.getContext('2d');
+  const el = {
+    score: $('score'), best: $('best'), mult: $('mult'), mute: $('mute'), pause: $('pause'),
+    menu: $('menu'), over: $('over'), paused: $('paused'), ovScore: $('ov-score'), ovInfo: $('ov-info')
+  };
+  const SW = 30;
+  const BEST_KEY = 'tideflip-best';
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const loadBest = () => { try { return Number(localStorage.getItem(BEST_KEY)) || 0; } catch (e) { return 0; } };
+  const saveBest = v => { try { localStorage.setItem(BEST_KEY, String(v)); } catch (e) {} };
+
+  let W = 0, H = 0, R = 16, SPH = 44, ceilY = 0, groundY = 0, PX = 0;
+  let muted = false, AC = null, master = null;
+
+  const S = {
+    mode: 'menu', t: 0, run: 0, scroll: 0, dist: 0, speed: 300, gold: 0, coinPts: 0,
+    combo: 0, comboT: 0, best: loadBest(), shake: 0, flash: 0, deadT: 0, readyT: 0,
+    newBest: false, nextX: 0, obs: [], coins: [], parts: [], trail: [],
+    stars: Array.from({ length: 120 }, () => ({ x: Math.random(), y: Math.random(), z: Math.random() * .7 + .3 }))
+  };
+  const P = { lane: 1, y: 0 }; // lane 1 = floor, lane 0 = ceiling
+
+  const laneY = lane => (lane ? groundY - R : ceilY + R);
+  const score = () => Math.floor(S.dist / 10) + S.coinPts;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = innerWidth; H = innerHeight;
+    cvs.width = Math.round(W * dpr); cvs.height = Math.round(H * dpr);
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ceilY = H * .24; groundY = H * .78;
+    R = clamp(H * .03, 12, 19);
+    SPH = clamp(H * .055, 30, 58);
+    PX = W * .22;
+    P.y = laneY(P.lane);
+  }
+
+  function reset() {
+    Object.assign(S, {
+      t: 0, run: 0, dist: 0, speed: 300, gold: 0, coinPts: 0, combo: 0, comboT: 0,
+      obs: [], coins: [], parts: [], trail: [], nextX: W + 60, shake: 0, flash: 0,
+      deadT: 0, readyT: 0, newBest: false
+    });
+    P.lane = 1; P.y = laneY(1);
+  }
+
+  function start() {
+    reset(); S.mode = 'play';
+    el.menu.hidden = true; el.over.hidden = true; el.paused.hidden = true;
+  }
+
+  function flip() {
+    P.lane = 1 - P.lane;
+    burst(PX, P.y, 'hsl(190, 100%, 70%)', 12, 180);
+    tone(520, .14, 'sawtooth', .07, 2.4);
+  }
+
+  function togglePause() {
+    if (S.mode === 'play') {
+      S.mode = 'paused'; el.paused.hidden = false; el.pause.textContent = 'Play';
+    } else if (S.mode === 'paused') {
+      S.mode = 'play'; el.paused.hidden = true; el.pause.textContent = 'Pause';
+    }
+  }
+
+  function act() {
+    audio();
+    if (S.mode === 'menu' || (S.mode === 'over' && S.readyT <= 0)) start();
+    else if (S.mode === 'play') flip();
+    else if (S.mode === 'paused') togglePause();
+  }
+
+  function toggleMute() {
+    muted = !muted;
+    el.mute.textContent = muted ? 'Sound off' : 'Sound on';
+  }
+
+  function spawnAhead() {
+    while (S.nextX < W + 40) {
+      const x = S.nextX, lane = Math.random() < .5 ? 1 : 0, r = Math.random();
+      let used;
+      if (r < .4) {
+        S.obs.push({ x, lane }); used = SW;
+      } else if (r < .6) {
+        S.obs.push({ x, lane }, { x: x + SW + 4, lane }); used = SW * 2 + 4;
+      } else if (r < .8) {
+        S.obs.push({ x, lane }, { x: x + 170, lane: 1 - lane }); used = 200;
+      } else if (r < .92) {
+        for (let i = 0; i < 5; i++) S.coins.push({ x: x + i * 36, lane, got: false });
+        used = 180;
+      } else {
+        for (let i = 0; i < 4; i++) S.coins.push({ x: x + i * 70, lane: i % 2 ? 1 - lane : lane, got: false });
+        used = 280;
+      }
+      S.nextX = x + used + rand(230, 330) * (1 - Math.min(S.speed, 600) / 1400);
+    }
+  }
+
+  function hitSpike(o) {
+    const x0 = o.x + 6, x1 = o.x + SW - 6;
+    const y0 = o.lane ? groundY - SPH * .8 : ceilY;
+    const y1 = o.lane ? groundY : ceilY + SPH * .8;
+    const cx = clamp(PX, x0, x1), cy = clamp(P.y, y0, y1);
+    const dx = PX - cx, dy = P.y - cy, rr = R * .7;
+    return dx * dx + dy * dy < rr * rr;
+  }
+
+  function collect(c) {
+    c.got = true; S.gold++;
+    const mult = 1 + Math.min(4, Math.floor(S.combo / 4));
+    S.coinPts += 10 * mult;
+    S.combo++; S.comboT = 1.8;
+    burst(c.x, laneY(c.lane), 'hsl(45, 100%, 65%)', 14, 260);
+    tone(660 + Math.min(S.combo, 24) * 30, .12, 'triangle', .16);
+  }
+
+  function die() {
+    S.mode = 'dying'; S.deadT = 0; S.shake = 18; S.flash = 1;
+    burst(PX, P.y, 'hsl(330, 100%, 65%)', 60, 520);
+    crashSfx();
+    const sc = score();
+    S.newBest = sc > S.best && sc > 0;
+    if (S.newBest) { S.best = sc; saveBest(sc); }
+  }
+
+  function showOver() {
+    S.mode = 'over'; S.readyT = .7;
+    el.ovScore.textContent = score();
+    el.ovInfo.textContent = S.gold + ' gold collected. ' + (S.newBest ? 'New personal best!' : 'Best: ' + S.best);
+    el.over.hidden = false;
+  }
+
+  function burst(x, y, col, n, sp) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2, v = rand(.3, 1) * sp;
+      S.parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 1, s: rand(2, 4.5), c: col });
+    }
+  }
+
+  function update(dt) {
+    S.t += dt;
+    S.shake = Math.max(0, S.shake - dt * 40);
+    S.flash = Math.max(0, S.flash - dt * 2.5);
+    const running = S.mode === 'play';
+    if (running) {
+      S.run += dt;
+      S.speed = Math.min(300 + S.run * 8, 640);
+    }
+    const v = running ? S.speed : S.mode === 'dying' ? S.speed * .15 : 0;
+    S.scroll += (v || 50) * dt;
+    const mv = v * dt;
+
+    for (const o of S.obs) o.x -= mv;
+    for (const c of S.coins) c.x -= mv;
+    for (const p of S.trail) { p.x -= mv; p.life -= dt * 2.2; }
+    S.trail = S.trail.filter(p => p.life > 0);
+    S.obs = S.obs.filter(o => o.x > -SW);
+    S.coins = S.coins.filter(c => !c.got && c.x > -R * 2);
+    for (const p of S.parts) {
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      const d = Math.exp(-dt * 2.5); p.vx *= d; p.vy *= d;
+      p.life -= dt * 1.5;
+    }
+    S.parts = S.parts.filter(p => p.life > 0);
+    P.y += (laneY(P.lane) - P.y) * (1 - Math.exp(-dt * 22));
+
+    if (running) {
+      S.nextX -= mv;
+      spawnAhead();
+      S.dist += S.speed * dt;
+      S.comboT -= dt;
+      if (S.comboT <= 0) S.combo = 0;
+      S.trail.push({ x: PX, y: P.y, life: 1 });
+      if (S.obs.some(hitSpike)) {
+        die();
+      } else {
+        for (const c of S.coins) {
+          if (c.got) continue;
+          const dx = c.x - PX, dy = P.y - laneY(c.lane);
+          if (dx * dx + dy * dy < (R + 10) * (R + 10)) collect(c);
+        }
+      }
+    }
+    if (S.mode === 'dying') {
+      S.deadT += dt;
+      if (S.deadT > .9) showOver();
+    }
+    if (S.mode === 'over') S.readyT -= dt;
+  }
+
+  function wave(base, amp, k, col) {
+    const ph = k * S.scroll;
+    g.beginPath(); g.moveTo(-12, base);
+    for (let x = 0; x <= W + 12; x += 12) g.lineTo(x, base + Math.sin(x * k + ph) * amp);
+    g.strokeStyle = col; g.lineWidth = 2; g.stroke();
+  }
+
+  function draw() {
+    const hue = (S.t * 12 + S.dist * .03) % 360;
+    g.save();
+    if (S.shake > 0) g.translate(rand(-1, 1) * S.shake, rand(-1, 1) * S.shake);
+
+    const bg = g.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, `hsl(${hue + 220}, 60%, 7%)`);
+    bg.addColorStop(1, `hsl(${hue + 270}, 70%, 14%)`);
+    g.fillStyle = bg; g.fillRect(-40, -40, W + 80, H + 80);
+
+    for (const s of S.stars) {
+      const x = ((s.x * W - S.scroll * s.z * .5) % W + W) % W;
+      g.globalAlpha = .25 + s.z * .5;
+      g.fillStyle = '#ffffff';
+      g.fillRect(x, s.y * H, s.z * 2.4, s.z * 2.4);
+    }
+    g.globalAlpha = 1;
+
+    g.fillStyle = 'rgba(0,0,0,.4)';
+    g.fillRect(-40, groundY, W + 80, H);
+    g.fillRect(-40, -40, W + 80, ceilY + 40);
+
+    const wc = hue + 170;
+    wave(groundY + 10, 7, .012, `hsla(${wc}, 100%, 70%, .35)`);
+    wave(groundY + 24, 10, .008, `hsla(${wc}, 100%, 70%, .18)`);
+    wave(ceilY - 10, 7, .012, `hsla(${wc}, 100%, 70%, .35)`);
+
+    const lc = `hsl(${hue + 180}, 100%, 68%)`;
+    g.shadowColor = lc; g.shadowBlur = 20; g.strokeStyle = lc; g.lineWidth = 3;
+    g.beginPath();
+    g.moveTo(-10, groundY); g.lineTo(W + 10, groundY);
+    g.moveTo(-10, ceilY); g.lineTo(W + 10, ceilY);
+    g.stroke();
+    g.shadowBlur = 0;
+
+    g.fillStyle = lc; g.globalAlpha = .45;
+    for (let x = -(S.scroll % 64); x < W; x += 64) {
+      g.fillRect(x, groundY + 8, 26, 2);
+      g.fillRect(x, ceilY - 10, 26, 2);
+    }
+    g.globalAlpha = 1;
+
+    for (const p of S.trail) {
+      g.globalAlpha = p.life * .55;
+      g.fillStyle = `hsl(${hue + 120}, 100%, 70%)`;
+      g.beginPath(); g.arc(p.x, p.y, R * (.4 + p.life * .5), 0, Math.PI * 2); g.fill();
+    }
+    g.globalAlpha = 1;
+
+    g.fillStyle = '#ffd166'; g.shadowColor = '#ffd166'; g.shadowBlur = 16;
+    for (const c of S.coins) {
+      const sx = Math.max(.15, Math.abs(Math.cos(S.t * 5 + c.x * .03)));
+      g.beginPath(); g.ellipse(c.x, laneY(c.lane), R * .6 * sx, R * .6, 0, 0, Math.PI * 2); g.fill();
+    }
+    g.shadowBlur = 0;
+
+    const sc = `hsl(${hue + 300}, 100%, 62%)`;
+    g.fillStyle = sc; g.shadowColor = sc; g.shadowBlur = 14;
+    for (const o of S.obs) {
+      g.beginPath();
+      if (o.lane) {
+        g.moveTo(o.x, groundY); g.lineTo(o.x + SW / 2, groundY - SPH); g.lineTo(o.x + SW, groundY);
+      } else {
+        g.moveTo(o.x, ceilY); g.lineTo(o.x + SW / 2, ceilY + SPH); g.lineTo(o.x + SW, ceilY);
+      }
+      g.fill();
+    }
+    g.shadowBlur = 0;
+
+    for (const p of S.parts) {
+      g.globalAlpha = Math.max(0, p.life);
+      g.fillStyle = p.c;
+      g.beginPath(); g.arc(p.x, p.y, p.s * (.4 + p.life * .6), 0, Math.PI * 2); g.fill();
+    }
+    g.globalAlpha = 1;
+
+    if (S.mode === 'menu' || S.mode === 'play' || S.mode === 'paused') {
+      const px = PX, py = P.y;
+      const gr = g.createRadialGradient(px, py, R * .2, px, py, R * 2.4);
+      gr.addColorStop(0, '#ffffff');
+      gr.addColorStop(.3, `hsl(${hue + 180}, 100%, 70%)`);
+      gr.addColorStop(1, 'hsla(0, 0%, 100%, 0)');
+      g.fillStyle = gr;
+      g.beginPath(); g.arc(px, py, R * 2.4, 0, Math.PI * 2); g.fill();
+      g.fillStyle = '#ffffff';
+      g.beginPath(); g.arc(px, py, R * .75, 0, Math.PI * 2); g.fill();
+    }
+
+    if (S.flash > .01) {
+      g.fillStyle = `rgba(255, 70, 140, ${S.flash * .35})`;
+      g.fillRect(-40, -40, W + 80, H + 80);
+    }
+    g.restore();
+  }
+
+  function updateHud() {
+    const sc = score();
+    el.score.textContent = sc;
+    el.best.textContent = Math.max(S.best, sc);
+    el.mult.textContent = 'x' + (1 + Math.min(4, Math.floor(S.combo / 4)));
+  }
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(.033, (now - last) / 1000);
+    last = now;
+    update(S.mode === 'paused' ? 0 : dt);
+    draw();
+    updateHud();
+    requestAnimationFrame(frame);
+  }
+
+  let actx = null;
+  function audio() {
+    if (!AC) {
+      try {
+        AC = new (window.AudioContext || window.webkitAudioContext)();
+        master = AC.createGain();
+        master.gain.value = .3;
+        master.connect(AC.destination);
+      } catch (e) { AC = null; }
+    }
+    if (AC && AC.state === 'suspended') AC.resume();
+  }
+
+  function tone(f, d, type, v, slide) {
+    if (!AC || muted) return;
+    const t = AC.currentTime, o = AC.createOscillator(), a = AC.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(f, t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(f * slide, t + d);
+    a.gain.setValueAtTime(v, t);
+    a.gain.exponentialRampToValueAtTime(.0001, t + d);
+    o.connect(a).connect(master);
+    o.start(t); o.stop(t + d + .05);
+  }
+
+  function crashSfx() {
+    if (!AC || muted) return;
+    const t = AC.currentTime, n = Math.floor(AC.sampleRate * .7);
+    const buf = AC.createBuffer(1, n, AC.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    const src = AC.createBufferSource(), a = AC.createGain();
+    src.buffer = buf; a.gain.value = .5;
+    src.connect(a).connect(master);
+    src.start(t);
+    tone(180, .5, 'sawtooth', .18, .15);
+  }
+
+  addEventListener('resize', resize);
+
+  addEventListener('pointerdown', e => {
+    if (e.target.closest && e.target.closest('button')) return;
+    act();
+  });
+
+  addEventListener('keydown', e => {
+    const k = e.key.toLowerCase();
+    if (k === ' ' || k === 'arrowup' || k === 'arrowdown' || k === 'w' || k === 's' || k === 'enter') {
+      e.preventDefault();
+      if (!e.repeat) act();
+    } else if (k === 'p' || k === 'escape') {
+      if (!e.repeat) togglePause();
+    } else if (k === 'm') {
+      toggleMute();
+    }
+  });
+
+  el.pause.addEventListener('click', e => {
+    e.stopPropagation(); togglePause(); el.pause.blur();
+  });
+  el.mute.addEventListener('click', e => {
+    e.stopPropagation(); toggleMute(); el.mute.blur();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && S.mode === 'play') togglePause();
+  });
+
+  resize();
+  reset();
+  el.best.textContent = S.best;
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
